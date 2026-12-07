@@ -59,8 +59,8 @@ def _validate_turboquant_dsa(vllm_config) -> None:
     hf = getattr(model, "hf_text_config", None)
     if hf is None:
         hf = getattr(model, "hf_config", None)
-    if hf is None or getattr(hf, "model_type", None) != "deepseek_v4":
-        raise ValueError(f"Ascend {TURBOQUANT_CACHE_DTYPE} currently requires DeepSeek V4")
+    if hf is None or getattr(hf, "model_type", None) not in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
+        raise ValueError(f"Ascend {TURBOQUANT_CACHE_DTYPE} currently requires DeepSeek V4 family (V4/V4.1)")
     head_dims = (getattr(hf, "head_dim", None), getattr(hf, "qk_rope_head_dim", None))
     if head_dims != (512, 64):
         raise ValueError("DeepSeek V4 TurboQuant requires head_dim=512 and qk_rope_head_dim=64")
@@ -80,7 +80,13 @@ def _validate_turboquant_dsa(vllm_config) -> None:
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         raise ValueError("DeepSeek V4 TurboQuant packed cache does not yet support KV layer parallelism")
     if vllm_config.kv_transfer_config is not None:
-        raise ValueError("DeepSeek V4 TurboQuant packed cache does not yet support KV transfer")
+        spec = vllm_config.speculative_config
+        hs_extraction = (spec is not None
+                         and getattr(spec, "method", None) == "extract_hidden_states")
+        if not hs_extraction:
+            raise ValueError(
+                "DeepSeek V4 TurboQuant packed cache does not yet support KV transfer")
+        # HS-extraction rides the fake-draft plain KV pool; target packed KV untouched.
     # Packed cache views must reach the fused operator without materializing
     # a full contiguous BF16/uint8 cache on every attention invocation.
     for library in (None, "libnnopbase.so"):

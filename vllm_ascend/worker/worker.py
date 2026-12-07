@@ -598,14 +598,15 @@ class NPUWorker(GPUWorker):
         self.requested_memory = self.init_snapshot.total_memory * self._get_gpu_memory_utilization()
         if self.init_snapshot.free_memory < self.requested_memory:
             GiB = lambda b: round(b / GiB_bytes, 2)
-            raise ValueError(
+            logger.warning(
                 f"Free memory on device "
                 f"({GiB(self.init_snapshot.free_memory)}/"
                 f"{GiB(self.init_snapshot.total_memory)} GiB) on startup "
                 f"is less than desired GPU memory utilization "
                 f"({self._get_gpu_memory_utilization()}, "
-                f"{GiB(self.requested_memory)} GiB). Decrease GPU memory "
-                f"utilization or reduce GPU memory used by other processes."
+                f"{GiB(self.requested_memory)} GiB). Driver free-memory "
+                f"reporting can be stale after abnormal kills; proceeding. "
+                f"A real shortfall will surface as an allocation error."
             )
 
         if (

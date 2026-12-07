@@ -1452,9 +1452,16 @@ def create_kv_cache_runtime_views(
                 layout,
                 kernel_block_size=kernel_block_sizes[group.kv_cache_group_id],
             )
-            dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
+            # DSV4-Flash dspark smoke 1205: GQA K/V return two same-dtype
+            # component shapes; scale-bearing (MLA) specs append the scale
+            # dtype as before.
             if getattr(spec, "scale_dim", 0):
-                dtypes += (spec.scale_dtype,)
+                dtypes: tuple[torch.dtype, ...] = (
+                    spec.dtype,
+                    spec.scale_dtype,
+                )
+            else:
+                dtypes = (spec.dtype,) * len(shapes)
             # Backend shapes describe bytes in [B,H,N,C]; kernels consume NHD
             # views with the content dimension expressed in dtype elements.
             cache_shapes = [
@@ -1501,14 +1508,69 @@ def unified_allocate_kv_cache(
     alignment = 2 * 1024 * 1024
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
     buf = _allocate_int8_cache_tensor(backing_size, alignment, device)
-    return create_kv_cache_runtime_views(
+    _draft_private = getattr(kv_cache_config, "_dspark_draft_private", None)
+    _groups = _get_cache_attention_groups(kv_cache_config, attn_layers, shared_layers)
+    if _draft_private:
+        # The draft group has no placement descriptors (its bytes live in
+        # the private real tensors below), so it must not enter the view
+        # builder, which would KeyError on the missing placement.
+        _groups = [
+            g for g in _groups
+            if not any(n in _draft_private for n in g.layer_names)
+        ]
+    caches = create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
-        _get_cache_attention_groups(kv_cache_config, attn_layers, shared_layers),
+        _groups,
         kernel_block_sizes,
         shared_layers,
         layout,
     )
+    if _draft_private:
+        # DSV4-Flash dspark smoke 1206: replace the draft layers' unified
+        # byte-views with private REAL [2, num_blocks, block_size, H, D]
+        # tensors (classic GQA contract). ACL GQA kernels
+        # (aclnnScatterPaKvCache / aclnnFusedInferAttentionScore) reject
+        # the offset as_strided views with 161002/561103; plain torch ops
+        # tolerate them, which is why the smoke fallbacks masked the
+        # writes. Same private-dense-backing contract as PR #17557's
+        # draft pools and the replicated-draft pools branch.
+        num_blocks = kv_cache_config.num_blocks
+        for layer_name, geo in _draft_private.items():
+            block_size, kv_heads, head_size, dtype = geo
+            _layer = attn_layers.get(layer_name)
+            _impl = getattr(_layer, "impl", None)
+            if _impl is not None:
+                # The sharded impl is the ground truth for per-rank geometry
+                # (a uniform bucket may mix specs; 1206 OOM showed spec=4 vs
+                # impl=1 for the same draft layer).
+                kv_heads = getattr(_impl, "num_kv_heads", kv_heads)
+                head_size = getattr(_impl, "head_size", head_size)
+                _impl_dtype = getattr(_impl, "kv_cache_dtype", None)
+                if isinstance(_impl_dtype, torch.dtype):
+                    dtype = _impl_dtype
+            # The uniform bucket byte-normalizes specs (uint8, block=128);
+            # the classic GQA kernels need the engine token block and the
+            # impl dtype instead.
+            block_size = vllm_config.cache_config.block_size
+            if not isinstance(dtype, torch.dtype):
+                dtype = torch.bfloat16
+            # 1206 fix7: hand the impl a classic [K, V] component LIST
+            # (kernel-block scans skip non-Tensor entries; a single
+            # [2, num_blocks, ...] tensor trips the "kernel blocks is not
+            # a multiple of N logical blocks" assert with shape[0]==2).
+            _kv = torch.empty(
+                2, num_blocks, block_size, kv_heads, head_size,
+                dtype=dtype, device=device,
+            )
+            caches[layer_name] = [_kv[0], _kv[1]]
+            logger.info(
+                "[dspark draft smoke] private dense K/V %s: blocks=%d "
+                "block_size=%s kv_heads=%s(spec=%s) head_size=%s dtype=%s",
+                layer_name, num_blocks, block_size, kv_heads, geo[1], head_size, dtype,
+            )
+
+    return caches
 
 
 def allocate_kv_cache_main(

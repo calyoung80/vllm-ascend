@@ -29,10 +29,14 @@ TARGET_EMBED_WEIGHT_NAMES = (
     "language_model.model.embed_tokens.weight",
     "model.language_model.embed_tokens.weight",
     "model.embed_tokens.weight",
+    # Ascend w8a8 dialect (no model. prefix, short names)
+    "embed.weight",
 )
 TARGET_LM_HEAD_WEIGHT_NAMES = (
     "language_model.lm_head.weight",
     "lm_head.weight",
+    # Ascend w8a8 dialect
+    "head.weight",
 )
 
 

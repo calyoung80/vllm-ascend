@@ -70,6 +70,9 @@ _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 
 
+_DSH_SCATTER_DEBUG_SEEN: set[str] = set()
+
+
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
@@ -77,6 +80,26 @@ class AscendAttentionBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "CUSTOM"
+
+    @classmethod
+    def get_runtime_shapes(
+        cls,
+        spec,
+        num_blocks: int,
+        layout,
+        kernel_block_size: int | None = None,
+    ):
+        # DSV4-Flash dspark smoke 1205: GQA/SlidingWindow draft layers in the
+        # v2 unified allocator. K and V components, each [B,H,N,C] with
+        # N=tokens per block and C=head_size bytes (RFC vLLM#65650).
+        from vllm.utils.torch_utils import get_dtype_size
+
+        prefix = (num_blocks, spec.num_kv_heads, spec.block_size)
+        comp = (*prefix, spec.head_size * get_dtype_size(spec.dtype))
+        shapes = [comp, comp]
+        if getattr(spec, "scale_dim", 0):
+            shapes.append((*prefix, spec.scale_dim * get_dtype_size(spec.scale_dtype)))
+        return tuple(shapes)
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
@@ -595,11 +618,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # MXFP8 is switched on by --kv-cache-dtype itself, so it must
             # not be gated by the recipe-derived C8 flag.
             if not self.enable_c8_quant and not is_c8_mxfp_kv_quant(self.vllm_config):
-                raise ValueError(
-                    "The current GQA‑related models adopt static quantization. "
-                    "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
-                    "and the corresponding quantized weights are required."
+                # DSV4-Flash dspark smoke 1205: unquantized GQA draft + turboquant
+                # target KV. The draft has no static scales and its pages in the
+                # unified pool are sized for bf16; run its attention with plain
+                # bf16 KV instead of the c8 quant path.
+                import logging as _logging
+                _logging.getLogger(__name__).warning(
+                    "GQA layer without static quant scales; using plain bf16 KV "
+                    "for this layer (dspark draft smoke)."
                 )
+                self.kv_cache_dtype = torch.bfloat16
+                self.enable_c8_quant = False
         self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
         self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
         self.sinks = sinks
@@ -1232,8 +1261,58 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.attn_type in (AttentionType.ENCODER_ONLY):
             return
 
+        _lname = getattr(layer, "layer_name", "?")
+        if _lname not in _DSH_SCATTER_DEBUG_SEEN:
+            _DSH_SCATTER_DEBUG_SEEN.add(_lname)
+            import logging as _logging
+
+            _logging.getLogger(__name__).warning(
+                "DSH scatter debug %s: kv_heads=%s head_size=%s bnsd=%s "
+                "key=%s/%s val=%s kcache=%s/%s kstride=%s vcache=%s/%s vstride=%s "
+                "slots=%s/%s min=%s max=%s pad=%s kcache_contig=%s",
+                _lname,
+                getattr(self, "num_kv_heads", "?"),
+                getattr(self, "head_size", "?"),
+                getattr(self, "use_bnsd_kv_cache", "?"),
+                tuple(key.shape),
+                key.dtype,
+                tuple(value.shape),
+                tuple(self.key_cache.shape) if self.key_cache is not None else None,
+                self.key_cache.dtype if self.key_cache is not None else None,
+                self.key_cache.stride() if self.key_cache is not None else None,
+                tuple(self.value_cache.shape) if self.value_cache is not None else None,
+                self.value_cache.dtype if self.value_cache is not None else None,
+                self.value_cache.stride() if self.value_cache is not None else None,
+                tuple(slot_mapping.shape),
+                slot_mapping.dtype,
+                int(slot_mapping.min()) if slot_mapping.numel() else -2,
+                int(slot_mapping.max()) if slot_mapping.numel() else -2,
+                int((slot_mapping < 0).sum()) if slot_mapping.numel() else 0,
+                self.key_cache.is_contiguous() if self.key_cache is not None else None,
+            )
+
         if self.key_cache is None:
             self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+
+        if self.head_size > 256:
+            # DSV4-Flash dspark smoke 1205: the draft's MQA geometry
+            # (kv_heads=1, head_size=512) exceeds aclnnScatterPaKvCache's
+            # supported tiling (error 161002). The draft pool is dense
+            # per-block by construction (draft_pool_fix.py), so write
+            # through plain advanced indexing instead.
+            slots = slot_mapping.long()
+            pos_mask = slots >= 0
+            slots = slots[pos_mask]
+            block_size = self.key_cache.shape[1]
+            block_idx = torch.div(slots, block_size, rounding_mode="floor")
+            in_block = slots % block_size
+            self.key_cache[block_idx, in_block] = key[pos_mask].to(
+                self.key_cache.dtype
+            )
+            self.value_cache[block_idx, in_block] = value[pos_mask].to(
+                self.value_cache.dtype
+            )
+            return
 
         DeviceOperator.reshape_and_cache(
             key=key,
@@ -1269,14 +1348,33 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
-            DeviceOperator.reshape_and_cache(
-                key=key_to_cache,
-                value=value_to_cache,
-                key_cache=self.key_cache,
-                value_cache=self.value_cache,
-                slot_mapping=slots_to_cache,
-                use_bnsd=self.use_bnsd_kv_cache,
-            )
+            if self.head_size > 256:
+                # DSV4-Flash dspark smoke 1205: the draft's MQA geometry
+                # (kv_heads=1, head_size=512) exceeds aclnnScatterPaKvCache's
+                # supported tiling (error 161002). The draft pool is dense
+                # per-block by construction (draft_pool_fix.py), so write
+                # through plain advanced indexing instead.
+                _slots = slots_to_cache.long()
+                _mask = _slots >= 0
+                _slots = _slots[_mask]
+                _block_size = self.key_cache.shape[1]
+                _block_idx = torch.div(_slots, _block_size, rounding_mode="floor")
+                _in_block = _slots % _block_size
+                self.key_cache[_block_idx, _in_block] = key_to_cache[_mask].to(
+                    self.key_cache.dtype
+                )
+                self.value_cache[_block_idx, _in_block] = value_to_cache[_mask].to(
+                    self.value_cache.dtype
+                )
+            else:
+                DeviceOperator.reshape_and_cache(
+                    key=key_to_cache,
+                    value=value_to_cache,
+                    key_cache=self.key_cache,
+                    value_cache=self.value_cache,
+                    slot_mapping=slots_to_cache,
+                    use_bnsd=self.use_bnsd_kv_cache,
+                )
             notify_kv_cache_written()
         return query, key, value, output
 

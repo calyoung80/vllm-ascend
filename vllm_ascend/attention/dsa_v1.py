@@ -811,14 +811,14 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         )
         sas_plan = get_dsa_attn_kv_plan(vllm_config, self.compressor_ratio)
         # Size the buffer for the metadata operator selected by the cache plan.
+        # The mixed-quant metadata ops (fp8 / turboquant) delegate to the
+        # mixed-quant aclnn op, which emits a 1024-element struct just like
+        # the base SAS op (verified empirically); only the plain BF16
+        # sparse_flash_mla_metadata emits the 2048-element layout.
         self.sas_metadata_buffer_size = (
             SPARSE_FLASH_MLA_METADATA_BUFFER_SIZE
             if sas_plan.get_dsa_sparse_attn_metadata_op()
-            in (
-                sparse_flash_mla_metadata,
-                mixed_quant_sparse_flash_mla_metadata_fp8,
-                mixed_quant_sparse_flash_mla_metadata_turboquant,
-            )
+            is sparse_flash_mla_metadata
             else SAS_METADATA_BUFFER_SIZE
         )
         scheduler_config = vllm_config.scheduler_config

@@ -24,6 +24,7 @@ from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block as _upstream_po
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
+    HiddenStateCacheSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpec,
@@ -31,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_kv_cache_spec_kind,
 )
@@ -114,11 +116,56 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_deepseek_v41_cache(kv_cache_spec):
             return make_cache_groups(group_cache_specs(kv_cache_spec))
 
-        grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)
+        # extract_hidden_states aux layers are HiddenStateCacheSpec (an
+        # MLAAttentionSpec subclass). group_and_unify would absorb them into
+        # the verifier MLA buckets and destroy the isolated group identity
+        # ExampleHiddenStatesConnector requires. Keep them out and merge
+        # all identical aux specs into one standalone group.
+        hidden_hs_specs = {
+            name: spec
+            for name, spec in kv_cache_spec.items()
+            if isinstance(spec, HiddenStateCacheSpec)
+        }
+        plain_specs = {
+            name: spec
+            for name, spec in kv_cache_spec.items()
+            if not isinstance(spec, HiddenStateCacheSpec)
+        }
+        # DSV4-Flash dspark smoke 1205: group_and_unify_kv_cache_specs only
+        # collects MLA/SWA-MLA layers, silently dropping spec-decode draft GQA
+        # layers from the exact-partition check. Keep them out of the
+        # mixed-page path and append their own groups, mirroring the
+        # hidden-state handling below.
+        aux_other_specs: dict[int, dict[str, KVCacheSpec]] = defaultdict(dict)
+        for _name in list(plain_specs):
+            _spec = plain_specs[_name]
+            if not isinstance(_spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
+                aux_other_specs[_spec.block_size][_name] = _spec
+                del plain_specs[_name]
+        grouped_specs = group_and_unify_kv_cache_specs(plain_specs)
         if grouped_specs is not None and len(grouped_specs) >= 2:
             # A uniform spec is not a mixed-page-size layout; grouping it here
             # would drop the C128 bucket the shared-tuple layout depends on.
-            return _get_kv_cache_groups_uniform_groups(grouped_specs)
+            groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
+            if hidden_hs_specs:
+                hs_spec = next(iter(hidden_hs_specs.values()))
+                groups.append(
+                    KVCacheGroupSpec(sorted(hidden_hs_specs.keys()), hs_spec)
+                )
+            for _bs in sorted(aux_other_specs):
+                _bucket = aux_other_specs[_bs]
+                _merged = UniformTypeKVCacheSpecs.from_specs(_bucket)
+                assert _merged is not None, (
+                    f"aux non-MLA bucket block_size={_bs} cannot unify"
+                )
+                groups.append(
+                    KVCacheGroupSpec(sorted(_bucket.keys()), _merged)
+                )
+            return groups
+        # Not the mixed-page layout: restore the aux layers for the generic
+        # paths below.
+        for _bs in aux_other_specs:
+            plain_specs.update(aux_other_specs[_bs])
 
         kimi_k3_groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(kv_cache_spec)
         if kimi_k3_groups is not None:
@@ -185,6 +232,31 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         qwen_bytes = get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)
         if qwen_bytes is not None:
             return qwen_bytes
+        hs_groups = [g for g in kv_cache_groups if _is_hidden_state_group(g)]
+        plain_groups = [
+            g for g in kv_cache_groups if not _is_hidden_state_group(g)
+        ]
+        if hs_groups and plain_groups:
+            # Hidden-state aux layers ride a plain upstream-sized pool
+            # outside the native target layout.
+            target_bpb = self._get_native_pool_bytes_per_block(
+                vllm_config, plain_groups
+            )
+            if target_bpb is None:
+                return None
+            return target_bpb + _upstream_pool_bytes_per_block(
+                vllm_config, hs_groups
+            )
+        gqa_draft_groups = [g for g in kv_cache_groups if _is_plain_gqa_draft_group(g, vllm_config)]
+        nondraft_groups = [g for g in kv_cache_groups if not _is_plain_gqa_draft_group(g, vllm_config)]
+        if gqa_draft_groups and nondraft_groups:
+            # DSV4-Flash dspark smoke 1205: the draft's plain GQA cache rides
+            # a dense upstream-planned pool outside the TurboQuant layout.
+            target_bpb = self._get_native_pool_bytes_per_block(vllm_config, nondraft_groups)
+            if target_bpb is not None:
+                return target_bpb + _upstream_pool_bytes_per_block(
+                    vllm_config, gqa_draft_groups
+                )
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
             return tq_cache.pool_bytes_per_block(kv_cache_groups)
         if _is_deepseek_v4_groups(kv_cache_groups):
@@ -218,6 +290,56 @@ def _get_replicated_draft_pools(
 def _page_sizes(spec: UniformTypeKVCacheSpecs) -> set[int]:
     """Distinct page sizes across a group's cache specs."""
     return {s.page_size_bytes for s in spec.kv_cache_specs.values()}
+
+
+def _is_hidden_state_group(group: KVCacheGroupSpec) -> bool:
+    """Whether a cache group holds extract_hidden_states aux layers."""
+    spec = group.kv_cache_spec
+    specs = (
+        spec.kv_cache_specs.values()
+        if isinstance(spec, UniformTypeKVCacheSpecs)
+        else (spec,)
+    )
+    return any(isinstance(s, HiddenStateCacheSpec) for s in specs)
+
+
+def _is_plain_gqa_draft_group(group: KVCacheGroupSpec, vllm_config=None) -> bool:
+    # DSV4-Flash dspark smoke 1206: only real spec-decode engines get the
+    # draft-pool split. The EHS teacher also carries plain-GQA aux groups
+    # (capture layers) that must stay inside the shared TurboQuant pool;
+    # splitting them made per-rank num_blocks diverge and tripped the
+    # scheduler's num_blocks-uniformity assert.
+    _spec = getattr(vllm_config, "speculative_config", None) if vllm_config is not None else None
+    # Only a real dspark spec-decode engine owns these groups; the EHS
+    # teacher also carries a speculative_config (method
+    # "extract_hidden_states") whose capture groups must stay in-pool.
+    # 1206: dflash family serves under method="dflash" with the draft
+    # architectures routing to DFlash2Qwen3ForCausalLM -- its GQA draft
+    # groups need the same private-pool treatment as dspark.
+    if _spec is None or getattr(_spec, "method", None) not in ("dspark", "dflash"):
+        return False
+    """Whether a cache group is a spec-decode draft's plain GQA cache.
+
+    DSV4-Flash dspark smoke 1205: the Qwen3-backbone draft's sliding-window
+    GQA layers must keep dense per-block strides (the classic Norm-mode
+    scatter requires them), so they ride an upstream-planned pool outside
+    the TurboQuant shared-slot overlay -- the same contract as the
+    replicated-draft pools and hidden-state plain-pool branches.
+    """
+    spec = group.kv_cache_spec
+    specs = list(
+        spec.kv_cache_specs.values()
+        if isinstance(spec, UniformTypeKVCacheSpecs)
+        else (spec,)
+    )
+    if not specs:
+        return False
+    return all(
+        isinstance(s, (FullAttentionSpec, SlidingWindowSpec))
+        and not isinstance(s, MLAAttentionSpec)
+        and getattr(s, "cache_dtype_str", None) != tq_cache.TURBOQUANT_CACHE_DTYPE
+        for s in specs
+    )
 
 
 def group_and_unify_kv_cache_specs(
@@ -505,6 +627,108 @@ def get_ascend_kv_cache_config_from_groups(
         else get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
     )
     pools = _get_replicated_draft_pools(kv_cache_groups)
+    hs_groups = [g for g in kv_cache_groups if _is_hidden_state_group(g)]
+    plain_groups = [
+        g for g in kv_cache_groups if not _is_hidden_state_group(g)
+    ]
+    if hs_groups and plain_groups and tq_cache.uses_turboquant_groups(plain_groups):
+        # extract_hidden_states aux layers ride a plain pool outside the
+        # TurboQuant shared-slot layout: the target keeps the native TQ
+        # descriptors while upstream materializes the hidden-state group
+        # with its standard single-layer-spec mechanism. Every pool
+        # shares the scheduler block count and owns a disjoint byte range
+        # (same contract as the replicated-draft pools branch above).
+        target_bpb = tq_cache.pool_bytes_per_block(plain_groups)
+        hs_bpb = _upstream_pool_bytes_per_block(vllm_config, hs_groups)
+        num_blocks = may_override_num_blocks(
+            vllm_config, available_memory // (target_bpb + hs_bpb)
+        )
+        target_size = num_blocks * target_bpb
+        hs_size = num_blocks * hs_bpb
+        _, target_tensors = tq_cache.cache_config(
+            vllm_config, plain_groups, target_size
+        )
+        hs_config = _upstream_get_kv_cache_config_from_groups(
+            vllm_config, hs_groups, hs_size
+        )
+        assert hs_config.num_blocks == num_blocks
+        total_size = target_size + hs_size
+        kv_cache_tensors = [
+            replace(tensor, size=total_size) for tensor in target_tensors
+        ] + [
+            replace(tensor, size=total_size, offset=target_size + tensor.offset)
+            for tensor in hs_config.kv_cache_tensors
+        ]
+        hs_config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=kv_cache_groups,
+            prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+        )
+        return _attach_transfer_and_speculation_metadata(vllm_config, hs_config)
+    gqa_draft_groups = [g for g in kv_cache_groups if _is_plain_gqa_draft_group(g, vllm_config)]
+    nondraft_groups = [g for g in kv_cache_groups if not _is_plain_gqa_draft_group(g, vllm_config)]
+    if gqa_draft_groups and nondraft_groups and tq_cache.uses_turboquant_groups(nondraft_groups):
+        # DSV4-Flash dspark smoke 1205: keep the draft's plain GQA K/V on a
+        # dense upstream-planned pool outside the TurboQuant shared-slot
+        # overlay (the classic Norm-mode KV scatter requires dense per-block
+        # strides). Same single-backing merge contract as the hidden-state
+        # plain-pool branch above and the replicated-draft pools.
+        target_bpb = tq_cache.pool_bytes_per_block(nondraft_groups)
+        draft_bpb = _upstream_pool_bytes_per_block(vllm_config, gqa_draft_groups)
+        num_blocks = may_override_num_blocks(
+            vllm_config, available_memory // (target_bpb + draft_bpb)
+        )
+        target_size = num_blocks * target_bpb
+        draft_size = num_blocks * draft_bpb
+        _, target_tensors = tq_cache.cache_config(
+            vllm_config, nondraft_groups, target_size
+        )
+        draft_config = _upstream_get_kv_cache_config_from_groups(
+            vllm_config, gqa_draft_groups, draft_size
+        )
+        assert draft_config.num_blocks == num_blocks
+        # 1206 fix6: the unified backing holds the target pool plus the
+        # upstream-planned state-cache side (compressor / indexer
+        # .state_cache layers keep their offset views -- the 11-15 topology
+        # whose context precompute ran); the true draft attention layers
+        # ride PRIVATE real tensors allocated by the worker
+        # (unified_allocate_kv_cache) instead of backing views.
+        total_size = target_size + draft_size
+        kv_cache_tensors = [
+            replace(tensor, size=total_size) for tensor in target_tensors
+        ] + [
+            replace(tensor, size=total_size, offset=target_size + tensor.offset)
+            for tensor in draft_config.kv_cache_tensors
+            if tensor.layers and all(".state_cache" in _n for _n in tensor.layers)
+        ]
+        draft_config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=kv_cache_groups,
+            prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+        )
+        # 1206: the draft layers' runtime caches are replaced with private
+        # REAL tensors by the allocator (unified_allocate_kv_cache); ACL
+        # GQA kernels reject byte-level as_strided views of the unified
+        # backing (161002/561103) even with standard geometry.
+        _draft_private = {}
+        for _g in gqa_draft_groups:
+            _sp = _g.kv_cache_spec
+            if isinstance(_sp, UniformTypeKVCacheSpecs):
+                # per-layer mapping: the uniform bucket keys specs by layer name;
+                # state_cache entries stay on the upstream-planned offset views
+                for _ln, _s in _sp.kv_cache_specs.items():
+                    if ".state_cache" in _ln:
+                        continue
+                    _draft_private[_ln] = (_s.block_size, _s.num_kv_heads, _s.head_size, _s.dtype)
+            else:
+                for _ln in _g.layer_names:
+                    if ".state_cache" in _ln:
+                        continue
+                    _draft_private[_ln] = (_sp.block_size, _sp.num_kv_heads, _sp.head_size, _sp.dtype)
+        draft_config._dspark_draft_private = _draft_private
+        return _attach_transfer_and_speculation_metadata(vllm_config, draft_config)
     if vllm_config.model_config.hf_config.model_type == "kimi_k31":
         kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, available_memory)
     elif is_step5_groups(kv_cache_groups):
